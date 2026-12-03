@@ -349,6 +349,105 @@ def executar_formatacao_matr():
     ui.root.after(0, ui.habilitar_automacao)
 
 
+def formatar_csv_cthb(caminho_entrada: str, pasta_saida_base: str) -> int:
+    """
+    Transforma o CSV original no formato CTHB e divide em HP e SADT.
+    """
+    with open(caminho_entrada, "r", encoding="latin-1", newline="") as f:
+        linhas = f.read().splitlines()
+
+    if not linhas:
+        raise ValueError("Arquivo vazio")
+
+    colunas = linhas[0].split(";")
+    if len(colunas) > 0:
+        colunas = colunas[1:]  # remove primeira coluna
+
+    idx_num = 1
+    idx_cod_operadora = 2
+    idx_tipo = 4
+    idx_dt_vigencia = 8
+
+    linhas_formatadas = []
+
+    for linha in linhas[1:]:
+        linha = linha.strip()
+        if not linha:
+            continue
+            
+        cols = linha.split(";")
+        if len(cols) > 0:
+            cols = cols[1:] # Remove primeira coluna
+        
+        while len(cols) < 32:
+            cols.append("")
+            
+        cols[idx_cod_operadora] = cols[idx_cod_operadora].zfill(3)
+        cols[idx_dt_vigencia] = cols[idx_dt_vigencia].zfill(8)
+        
+        linhas_formatadas.append(cols)
+
+    os.makedirs(pasta_saida_base, exist_ok=True)
+    nome_arq_base = os.path.splitext(os.path.basename(caminho_entrada))[0].replace("_original", "")
+    linhas_totais = 0
+    
+    idx_pasta = 1
+    for tipo in ('HP', 'SADT'):
+        saida_final = []
+        seq = 1
+        
+        for cols in linhas_formatadas:
+            cols_copia = list(cols)
+            cols_copia[idx_num] = str(seq)
+            cols_copia[idx_tipo] = tipo
+            
+            saida_final.append(";".join(cols_copia))
+            seq += 1
+            
+        subpasta = f"{idx_pasta:02d}_cthb_{tipo.lower()}"
+        pasta_completa = os.path.join(pasta_saida_base, subpasta)
+        os.makedirs(pasta_completa, exist_ok=True)
+        
+        dest = os.path.join(pasta_completa, f"{nome_arq_base}_CTHB_{tipo}.csv")
+        with open(dest, "w", encoding="latin-1", newline="") as f:
+            f.write("\n".join(saida_final))
+        linhas_totais += (seq - 1)
+        idx_pasta += 1
+
+    return linhas_totais
+
+
+def executar_formatacao_cthb():
+    """Roda em thread separada. Formata CSVs usando lógica CTHB."""
+    if not arquivos_selecionados:
+        log("❌ Nenhum arquivo selecionado!")
+        return
+    if not pasta_saida:
+        log("❌ Pasta de saída não definida!")
+        return
+
+    ui.root.after(0, ui.bloquear_botoes_fase1)
+
+    total_ok = total_err = 0
+    log("═" * 48)
+    log(f"🚀 Formatando {len(arquivos_selecionados)} arquivo(s) em CTHB (2 subpastas por arquivo)...")
+
+    for arq in sorted(arquivos_selecionados, key=_natural_sort_key):
+        try:
+            qtd = formatar_csv_cthb(arq, pasta_saida)
+            log(f"  ✅ {os.path.basename(arq)}  →  {qtd} linhas totais (dividido)")
+            total_ok += 1
+        except Exception as ex:
+            log(f"  ❌ {os.path.basename(arq)}: {ex}")
+            total_err += 1
+
+    log("\n" + "═" * 48)
+    log(f"✅ Formatação CTHB concluída!  {total_ok} processado(s)."
+        + (f"  ⚠️ {total_err} erro(s)." if total_err else ""))
+
+    ui.root.after(0, ui.liberar_botoes_fase1)
+    ui.root.after(0, ui.habilitar_automacao)
+
 # ══════════════════════════════════════════════════════════════════
 # FASE 2 — SELENIUM / AUTOMAÇÃO VOXIS
 # ══════════════════════════════════════════════════════════════════
@@ -751,7 +850,7 @@ def executar_automacao(modo="NORMAL"):
 
         _fazer_login(_driver, wait)
         
-        modo_servico = "MATR" if modo == "MATR" else CONF["servico"]
+        modo_servico = modo if modo in ("MATR", "CTHB") else CONF["servico"]
 
         for passo in PASSOS:
             if _stop_flag:
@@ -935,6 +1034,7 @@ class AutoVoxisUI:
         fr_modos.pack(fill="x", padx=12, pady=(3, 0))
         tk.Radiobutton(fr_modos, text="Fluxo Padrão (CMAT)", variable=self.modo_fluxo, value="NORMAL", bg=C["bg"], fg=C["texto"], selectcolor=C["card"], activebackground=C["bg"], activeforeground=C["azul"], command=self._on_modo_change).pack(side="left")
         tk.Radiobutton(fr_modos, text="Fluxo MATR", variable=self.modo_fluxo, value="MATR", bg=C["bg"], fg=C["texto"], selectcolor=C["card"], activebackground=C["bg"], activeforeground=C["azul"], command=self._on_modo_change).pack(side="left", padx=10)
+        tk.Radiobutton(fr_modos, text="Fluxo CTHB", variable=self.modo_fluxo, value="CTHB", bg=C["bg"], fg=C["texto"], selectcolor=C["card"], activebackground=C["bg"], activeforeground=C["azul"], command=self._on_modo_change).pack(side="left")
 
         tk.Label(self._corpo, text="FASE 1 · FORMATAÇÃO", fg=C["dim"],
                  bg=C["bg"], font=("Segoe UI", 7, "bold")).pack(
@@ -1008,6 +1108,19 @@ class AutoVoxisUI:
                         "label": f"{idx} · UPLOAD MATR {tipo} {classe}",
                     })
                     idx += 1
+        elif modo == "CTHB":
+            PASSOS = []
+            idx = 1
+            for tipo in ('HP', 'SADT'):
+                pasta = f"{idx:02d}_cthb_{tipo.lower()}"
+                PASSOS.append({
+                    "id": idx,
+                    "transacao": "CTHB",
+                    "tab_preco": "CTHB",
+                    "pasta": pasta,
+                    "label": f"{idx} · UPLOAD CTHB {tipo}",
+                })
+                idx += 1
         else:
             PASSOS = _gerar_passos(CONF.get("tabelas_preco", []))
 
@@ -1117,6 +1230,8 @@ class AutoVoxisUI:
         modo = self.modo_fluxo.get()
         if modo == "MATR":
             threading.Thread(target=executar_formatacao_matr, daemon=True).start()
+        elif modo == "CTHB":
+            threading.Thread(target=executar_formatacao_cthb, daemon=True).start()
         else:
             threading.Thread(target=executar_formatacao, daemon=True).start()
 
