@@ -8,15 +8,25 @@ Autor: Pedro Henrique
 """
 
 import os
+import io
+import gc
 import re
+import csv
+import stat
+import math
 import json
 import time
+import shutil
+import zipfile
 import threading
 import queue
 import subprocess
+import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
+from decimal import Decimal
 import tkinter as tk
 from tkinter import filedialog, messagebox
-from datetime import datetime
+from datetime import datetime, date, time as dt_time, timedelta
 
 from selenium import webdriver
 from selenium.webdriver.common.by import By
@@ -136,7 +146,7 @@ def _nivel(msg: str) -> str:
     if any(x in m for x in ("❌", "CRÍTICO")):                                       return "erro"
     if any(x in m for x in ("⚠️", "Timeout")):                                      return "aviso"
     if any(x in m for x in ("⏳", "Aguard", "aguard", "Processan")):                return "aviso"
-    if any(x in m for x in ("🚀","📁","📂","→","📋","🔑","📄","🎉","⏸","🛑","▶")): return "info"
+    if any(x in m for x in ("🚀","📁","📂","→","📋","🔑","📄","🎉","⏸","🛑","▶","🔄","🔎","ℹ️")): return "info"
     if "═" in m or "─" in m:                                                         return "dim"
     return "info"
 
@@ -145,6 +155,719 @@ def log(mensagem: str):
     print(f"[{hora}] {mensagem}")
     if ui:
         log_queue.put((mensagem, _nivel(mensagem)))
+
+
+# ══════════════════════════════════════════════════════════════════
+# INSPEÇÃO DE ENTRADA E CONVERSÃO EXCEL → CSV (PADRÃO VOXIS ';')
+# ══════════════════════════════════════════════════════════════════
+EXTENSOES_CSV     = (".csv",)
+EXTENSOES_EXCEL   = (".xlsx", ".xls", ".xlsm")
+EXTENSOES_ENTRADA = EXTENSOES_CSV + EXTENSOES_EXCEL
+
+_COLUNAS_CHAVE_VOXIS = {
+    "TIP_REGISTRO",
+    "NUM_LINHA_ARQUIVO",
+    "COD_OPERADORA",
+    "IDT_SERVICO",
+    "TAB_PRECO",
+    "TIP_TRANSACAO",
+    "TIP_MOVIMENTO",
+    "FIM_REG",
+}
+
+
+def _arquivo_temporario_ou_ignorado(nome: str) -> bool:
+    """Ignora arquivos temporários de lock do Excel (~$), ocultos e de sistema."""
+    n = nome.strip()
+    return (
+        not n
+        or n.startswith("~$")
+        or n.startswith(".")
+        or n.startswith(".tmp_")
+        or n.lower() in ("desktop.ini", "thumbs.db")
+    )
+
+
+def _detectar_formato_arquivo(caminho: str) -> str:
+    """
+    Identifica o formato real inspecionando os magic bytes do cabeçalho binário
+    antes de confiar apenas na extensão do arquivo.
+
+    Retornos possíveis:
+      - 'xlsx'        : OpenXML (.xlsx / .xlsm — container ZIP)
+      - 'xls'         : Excel legado BIFF8 (.xls — container OLE2)
+      - 'html_xls'    : Tabela HTML exportada por ERP com extensão .xls
+      - 'xml_xls'     : XML Spreadsheet 2003 exportado com extensão .xls
+      - 'texto_excel' : Texto delimitado salvo com extensão .xls/.xlsx
+      - 'csv'         : Arquivo CSV textual padrão
+    """
+    try:
+        with open(caminho, "rb") as f:
+            cab = f.read(4096)
+    except PermissionError:
+        raise PermissionError(
+            f"O arquivo '{os.path.basename(caminho)}' está em uso "
+            "(provavelmente aberto no Excel). Feche-o e tente novamente."
+        )
+
+    if not cab:
+        raise ValueError(f"Arquivo vazio (0 bytes): {os.path.basename(caminho)}")
+
+    if cab.startswith(b"PK\x03\x04"):
+        return "xlsx"
+    if cab.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return "xls"
+
+    if cab.startswith((b"\xff\xfe", b"\xfe\xff")):
+        amostra = cab.decode("utf-16", errors="ignore")
+    else:
+        amostra = cab.decode("latin-1", errors="ignore")
+
+    amostra_limpa = amostra.lstrip("\ufeff \t\r\n").lower()
+    if amostra_limpa.startswith(("<!doctype html", "<html", "<table", "<meta")) or (
+        "<table" in amostra_limpa and "<tr" in amostra_limpa
+    ):
+        return "html_xls"
+    if amostra_limpa.startswith("<?xml") and (
+        "<workbook" in amostra_limpa or "spreadsheet" in amostra_limpa
+    ):
+        return "xml_xls"
+
+    ext = os.path.splitext(caminho)[1].lower()
+    if ext in EXTENSOES_EXCEL:
+        return "texto_excel"
+    return "csv"
+
+
+def _extrair_zeros_mascara(number_format: str) -> int:
+    """
+    Detecta máscaras numéricas de preenchimento com zeros no Excel (ex: '000', '00000000')
+    para preservar zeros à esquerda em códigos numéricos formatados na planilha.
+    """
+    if not number_format:
+        return 0
+    secao_positiva = str(number_format).split(";")[0].strip()
+    secao_limpa = re.sub(r"\[[^\]]*\]", "", secao_positiva).strip().strip('"')
+    if re.fullmatch(r"0{2,}", secao_limpa):
+        return len(secao_limpa)
+    return 0
+
+
+def _formatar_valor_celula(valor, number_format: str = "") -> str:
+    """
+    Converte um valor nativo de célula Excel para string limpa compatível com CSV VOXIS:
+      - Datas/timestamps → DDMMYYYY (8 dígitos sem barras)
+      - Floats inteiros (ex: 77.0, 10101020.0) → inteiro puro ('77', '10101020')
+      - Máscaras de zero à esquerda (ex: '000') → preserva zeros ('077')
+      - Floats decimais → representação exata sem notação científica
+      - Strings → remove quebras de linha/tabs internas e espaços extremos
+    """
+    if valor is None:
+        return ""
+    if isinstance(valor, bool):
+        return "1" if valor else "0"
+    if isinstance(valor, datetime):
+        return valor.strftime("%d%m%Y")
+    if isinstance(valor, date):
+        return valor.strftime("%d%m%Y")
+    if isinstance(valor, dt_time):
+        return valor.strftime("%H%M%S")
+    if isinstance(valor, int):
+        zeros = _extrair_zeros_mascara(number_format)
+        txt = str(valor)
+        return txt.zfill(zeros) if (zeros and valor >= 0) else txt
+    if isinstance(valor, float):
+        if math.isnan(valor) or math.isinf(valor):
+            return ""
+        if valor.is_integer():
+            iv = int(valor)
+            zeros = _extrair_zeros_mascara(number_format)
+            txt = str(iv)
+            return txt.zfill(zeros) if (zeros and iv >= 0) else txt
+        d = Decimal(str(round(valor, 10))).normalize()
+        return format(d, "f")
+
+    return (
+        str(valor)
+        .replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\t", " ")
+        .strip()
+    )
+
+
+def _tem_colunas_voxis(linhas_amostra: list) -> bool:
+    """Verifica se alguma das primeiras linhas contém cabeçalhos típicos do VOXIS."""
+    for linha in linhas_amostra[:5]:
+        tokens = {c.strip().upper() for c in linha if c and c.strip()}
+        if tokens & _COLUNAS_CHAVE_VOXIS:
+            return True
+    return False
+
+
+def _ler_xlsx_openpyxl(caminho: str) -> list:
+    """Leitura otimizada (.xlsx / .xlsm) via openpyxl em buffer de memória (sem travar arquivo no Windows)."""
+    import openpyxl
+
+    with open(caminho, "rb") as fh:
+        buffer_mem = io.BytesIO(fh.read())
+
+    wb = openpyxl.load_workbook(buffer_mem, read_only=True, data_only=True)
+    try:
+        abas_validas = []
+        aba_escolhida = None
+
+        for nome_aba in wb.sheetnames:
+            ws = wb[nome_aba]
+            amostra = []
+            gen_amostra = ws.iter_rows(values_only=False)
+            try:
+                for row in gen_amostra:
+                    vals = [
+                        _formatar_valor_celula(
+                            getattr(c, "value", None),
+                            getattr(c, "number_format", "") or "",
+                        )
+                        for c in row
+                    ]
+                    if any(v != "" for v in vals):
+                        amostra.append(vals)
+                        if len(amostra) >= 5:
+                            break
+            finally:
+                gen_amostra.close()
+            if amostra:
+                abas_validas.append((nome_aba, _tem_colunas_voxis(amostra)))
+
+        if not abas_validas:
+            raise ValueError("Planilha Excel não possui abas com dados")
+
+        for nome_aba, eh_voxis in abas_validas:
+            if eh_voxis:
+                aba_escolhida = nome_aba
+                break
+        if aba_escolhida is None:
+            aba_escolhida = abas_validas[0][0]
+
+        if len(abas_validas) > 1:
+            log(f"  ℹ️ Múltiplas abas preenchidas em '{os.path.basename(caminho)}' — usando '{aba_escolhida}'")
+
+        ws = wb[aba_escolhida]
+        linhas = []
+        for row in ws.iter_rows(values_only=False):
+            linhas.append([
+                _formatar_valor_celula(
+                    getattr(c, "value", None),
+                    getattr(c, "number_format", "") or "",
+                )
+                for c in row
+            ])
+        return linhas
+    finally:
+        wb.close()
+        buffer_mem.close()
+
+
+def _indice_coluna_excel(ref_celula: str) -> int:
+    """Converte referência de célula OpenXML (ex: 'C12', 'AA1') para índice 0-based."""
+    letras = ""
+    for ch in ref_celula:
+        if ch.isalpha():
+            letras += ch.upper()
+        else:
+            break
+    idx = 0
+    for ch in letras:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(idx - 1, 0)
+
+
+def _ler_xlsx_stdlib_fallback(caminho: str) -> list:
+    """
+    Fallback nativo em Python puro (zipfile + ElementTree) para leitura de .xlsx
+    caso o ambiente seja executado fora do venv sem openpyxl instalado.
+    """
+    ns_main = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    datas_builtin = {14, 15, 16, 17, 22, 27, 30, 36, 45, 46, 47, 50, 57}
+
+    with open(caminho, "rb") as fh:
+        buffer_mem = io.BytesIO(fh.read())
+
+    with zipfile.ZipFile(buffer_mem, "r") as zf:
+        nomes_zip = set(zf.namelist())
+
+        # 1. Shared strings
+        shared_strings = []
+        if "xl/sharedStrings.xml" in nomes_zip:
+            raiz_ss = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in raiz_ss.findall("s:si", ns_main):
+                partes = [t.text or "" for t in si.findall(".//s:t", ns_main)]
+                shared_strings.append("".join(partes))
+
+        # 2. Estilos numéricos (datas e zeros à esquerda)
+        estilos_xf = []
+        if "xl/styles.xml" in nomes_zip:
+            raiz_st = ET.fromstring(zf.read("xl/styles.xml"))
+            num_fmts = {}
+            for nf in raiz_st.findall(".//s:numFmts/s:numFmt", ns_main):
+                nf_id = int(nf.attrib.get("numFmtId", "0"))
+                num_fmts[nf_id] = nf.attrib.get("formatCode", "")
+            for xf in raiz_st.findall(".//s:cellXfs/s:xf", ns_main):
+                nf_id = int(xf.attrib.get("numFmtId", "0"))
+                codigo = num_fmts.get(nf_id, "")
+                limpo = re.sub(r"\[[^\]]*\]", "", codigo).lower()
+                eh_data = (nf_id in datas_builtin) or (
+                    any(k in limpo for k in ("yy", "dd", "mm"))
+                    and not re.fullmatch(r"[0#.,;%\s-]+", limpo or "0")
+                )
+                estilos_xf.append((eh_data, codigo))
+
+        # 3. Localiza a primeira worksheet disponível
+        planilhas = sorted(
+            n for n in nomes_zip
+            if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+        )
+        if not planilhas:
+            raise ValueError("Estrutura .xlsx inválida (nenhuma worksheet encontrada)")
+
+        epoca_excel = datetime(1899, 12, 30)
+        linhas = []
+        raiz_ws = ET.fromstring(zf.read(planilhas[0]))
+
+        for row_el in raiz_ws.findall(".//s:sheetData/s:row", ns_main):
+            mapa_cols = {}
+            max_col = -1
+            for idx_seq, c_el in enumerate(row_el.findall("s:c", ns_main)):
+                ref = c_el.attrib.get("r", "")
+                col_idx = _indice_coluna_excel(ref) if ref else idx_seq
+                max_col = max(max_col, col_idx)
+
+                tipo = c_el.attrib.get("t", "")
+                estilo_idx = int(c_el.attrib.get("s", "0"))
+                eh_data, cod_fmt = (
+                    estilos_xf[estilo_idx]
+                    if 0 <= estilo_idx < len(estilos_xf)
+                    else (False, "")
+                )
+
+                v_el = c_el.find("s:v", ns_main)
+                is_el = c_el.find("s:is", ns_main)
+
+                if tipo == "s" and v_el is not None and v_el.text is not None:
+                    s_idx = int(v_el.text)
+                    val_str = shared_strings[s_idx] if 0 <= s_idx < len(shared_strings) else ""
+                elif tipo == "inlineStr" and is_el is not None:
+                    val_str = "".join(t.text or "" for t in is_el.findall(".//s:t", ns_main))
+                elif tipo == "b" and v_el is not None:
+                    val_str = "1" if v_el.text == "1" else "0"
+                elif tipo == "e":
+                    val_str = ""
+                elif v_el is not None and v_el.text is not None:
+                    bruto = v_el.text.strip()
+                    if tipo == "str":
+                        val_str = _formatar_valor_celula(bruto)
+                    else:
+                        try:
+                            num = float(bruto)
+                            if eh_data and num > 0:
+                                dt_val = epoca_excel + timedelta(days=num)
+                                val_str = dt_val.strftime("%d%m%Y")
+                            else:
+                                val_str = _formatar_valor_celula(num, cod_fmt)
+                        except ValueError:
+                            val_str = _formatar_valor_celula(bruto)
+                else:
+                    val_str = ""
+
+                mapa_cols[col_idx] = val_str
+
+            if max_col >= 0:
+                linhas.append([mapa_cols.get(i, "") for i in range(max_col + 1)])
+        return linhas
+
+
+def _ler_xls_legado(caminho: str) -> list:
+    """Leitura de arquivos Excel binários legados (.xls BIFF8) via xlrd."""
+    try:
+        import xlrd
+    except ImportError:
+        raise RuntimeError(
+            "Pacote 'xlrd' não encontrado para ler arquivo .xls legado. "
+            "Instale com: pip install xlrd openpyxl"
+        )
+
+    with open(caminho, "rb") as fh:
+        conteudo_bin = fh.read()
+
+    wb = xlrd.open_workbook(file_contents=conteudo_bin)
+    try:
+        abas_validas = []
+        for sh in wb.sheets():
+            if sh.nrows == 0 or sh.ncols == 0:
+                continue
+            amostra = []
+            for r in range(min(sh.nrows, 5)):
+                vals = [str(sh.cell_value(r, c)).strip() for c in range(sh.ncols)]
+                if any(vals):
+                    amostra.append(vals)
+            if amostra:
+                abas_validas.append((sh, _tem_colunas_voxis(amostra)))
+
+        if not abas_validas:
+            raise ValueError("Planilha .xls não possui abas com dados")
+
+        aba_escolhida = next(
+            (sh for sh, eh_voxis in abas_validas if eh_voxis),
+            abas_validas[0][0],
+        )
+        if len(abas_validas) > 1:
+            log(f"  ℹ️ Múltiplas abas preenchidas em '{os.path.basename(caminho)}' — usando '{aba_escolhida.name}'")
+
+        linhas = []
+        for r in range(aba_escolhida.nrows):
+            linha = []
+            for c in range(aba_escolhida.ncols):
+                ctype = aba_escolhida.cell_type(r, c)
+                cval = aba_escolhida.cell_value(r, c)
+                if ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK, xlrd.XL_CELL_ERROR):
+                    linha.append("")
+                elif ctype == xlrd.XL_CELL_DATE:
+                    dt_val = xlrd.xldate_as_datetime(cval, wb.datemode)
+                    linha.append(dt_val.strftime("%d%m%Y"))
+                elif ctype == xlrd.XL_CELL_BOOLEAN:
+                    linha.append("1" if cval else "0")
+                elif ctype == xlrd.XL_CELL_NUMBER:
+                    linha.append(_formatar_valor_celula(float(cval)))
+                else:
+                    linha.append(_formatar_valor_celula(str(cval)))
+            linhas.append(linha)
+        return linhas
+    finally:
+        wb.release_resources()
+
+
+class _ExtratorTabelaHTML(HTMLParser):
+    """Extrai linhas e células de arquivos .xls exportados como tabela HTML."""
+    def __init__(self):
+        super().__init__()
+        self.linhas = []
+        self._linha_atual = None
+        self._celula_atual = None
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t == "tr":
+            self._linha_atual = []
+        elif t in ("td", "th") and self._linha_atual is not None:
+            self._celula_atual = []
+
+    def handle_data(self, data):
+        if self._celula_atual is not None:
+            self._celula_atual.append(data)
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in ("td", "th") and self._celula_atual is not None and self._linha_atual is not None:
+            self._linha_atual.append(_formatar_valor_celula("".join(self._celula_atual)))
+            self._celula_atual = None
+        elif t == "tr" and self._linha_atual is not None:
+            if any(c != "" for c in self._linha_atual):
+                self.linhas.append(self._linha_atual)
+            self._linha_atual = None
+
+
+def _ler_html_xls(caminho: str) -> list:
+    conteudo = _ler_texto_flexivel(caminho)
+    parser = _ExtratorTabelaHTML()
+    parser.feed(conteudo)
+    return parser.linhas
+
+
+def _ler_xml_spreadsheet(caminho: str) -> list:
+    """Lê arquivos .xls exportados no padrão XML Spreadsheet 2003."""
+    conteudo = _ler_texto_flexivel(caminho)
+    raiz = ET.fromstring(conteudo)
+    linhas = []
+    for elem in raiz.iter():
+        if elem.tag.endswith("Row"):
+            linha = []
+            col_atual = 0
+            for cell in elem:
+                if not cell.tag.endswith("Cell"):
+                    continue
+                for attr_k, attr_v in cell.attrib.items():
+                    if attr_k.endswith("Index"):
+                        alvo = int(attr_v) - 1
+                        while col_atual < alvo:
+                            linha.append("")
+                            col_atual += 1
+                texto_cel = ""
+                for sub in cell.iter():
+                    if sub.tag.endswith("Data") and sub.text:
+                        texto_cel = _formatar_valor_celula(sub.text)
+                        break
+                linha.append(texto_cel)
+                col_atual += 1
+            linhas.append(linha)
+    return linhas
+
+
+def _ler_texto_flexivel(caminho: str) -> str:
+    """Lê arquivo texto detectando UTF-8 (com/sem BOM), UTF-16 ou Latin-1/CP1252."""
+    with open(caminho, "rb") as f:
+        dados = f.read()
+    if dados.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return dados.decode("utf-16")
+    try:
+        return dados.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return dados.decode("latin-1")
+
+
+def _ler_linhas_csv(caminho: str) -> list:
+    """Lê linhas de um CSV garantindo compatibilidade com UTF-8, UTF-8-BOM e Latin-1."""
+    caminho_real = garantir_arquivo_csv(caminho)
+    return _ler_texto_flexivel(caminho_real).splitlines()
+
+
+def _ler_texto_excel_delimitado(caminho: str) -> list:
+    """Lê arquivos texto delimitados (; / TAB / ,) salvos com extensão .xls."""
+    conteudo = _ler_texto_flexivel(caminho)
+    linhas_brutas = [l for l in conteudo.splitlines() if l.strip()]
+    if not linhas_brutas:
+        return []
+    primeira = linhas_brutas[0]
+    contagens = {sep: primeira.count(sep) for sep in (";", "\t", ",")}
+    delim = max(contagens, key=contagens.get) if max(contagens.values()) > 0 else ";"
+    leitor = csv.reader(linhas_brutas, delimiter=delim)
+    return [[_formatar_valor_celula(c) for c in row] for row in leitor]
+
+
+def _extrair_matriz_excel(caminho: str, formato: str) -> list:
+    """Despacha a leitura da planilha para o motor apropriado ao formato real."""
+    if formato == "xlsx":
+        try:
+            return _ler_xlsx_openpyxl(caminho)
+        except ImportError:
+            return _ler_xlsx_stdlib_fallback(caminho)
+    if formato == "xls":
+        return _ler_xls_legado(caminho)
+    if formato == "html_xls":
+        return _ler_html_xls(caminho)
+    if formato == "xml_xls":
+        return _ler_xml_spreadsheet(caminho)
+    if formato == "texto_excel":
+        return _ler_texto_excel_delimitado(caminho)
+    raise ValueError(f"Formato não suportado para conversão: {formato}")
+
+
+def _normalizar_matriz_para_csv_voxis(linhas_brutas: list) -> tuple:
+    """
+    Normaliza a matriz extraída do Excel para o padrão estrito de divisão de colunas ';'
+    esperado pelos formatadores do AutoVoxis (CMAT, MATR e CTHB):
+      1. Remove linhas inteiramente em branco e colunas fantasmas à direita.
+      2. Resgata planilhas onde o CSV inteiro ficou concentrado na Coluna A separado por ';'.
+      3. Preserva ou reconstrói a 1ª coluna sequencial sem nome no cabeçalho
+         (';TIP_REGISTRO;NUM_LINHA_ARQUIVO;...') exigida pelo parser de colunas.
+      4. Garante contagem uniforme de colunas separadas por ';' em todas as linhas.
+
+    Retorna (linhas_csv_formatadas, qtd_linhas_dados).
+    """
+    linhas_uteis = [
+        [c.strip() for c in r]
+        for r in linhas_brutas
+        if any(c and c.strip() != "" for c in r)
+    ]
+    if not linhas_uteis:
+        raise ValueError("A planilha Excel não contém registros válidos")
+
+    # Caso especial: CSV salvo em Excel com tudo agrupado na Coluna A separado por ';'
+    amostra_col_unica = linhas_uteis[:20]
+    if (
+        all(all(c == "" for c in r[1:]) for r in amostra_col_unica)
+        and amostra_col_unica[0][0].count(";") >= 3
+    ):
+        linhas_uteis = [
+            [_formatar_valor_celula(p) for p in r[0].split(";")]
+            for r in linhas_uteis
+        ]
+    else:
+        # Sanitiza eventual ';' interno em células de texto para não deslocar colunas
+        linhas_uteis = [
+            [c.replace(";", ",") for c in r]
+            for r in linhas_uteis
+        ]
+
+    # Determina a última coluna efetivamente utilizada (descarta colunas fantasmas do Excel)
+    max_col_idx = 0
+    for r in linhas_uteis:
+        for idx in range(len(r) - 1, -1, -1):
+            if r[idx] != "":
+                if idx > max_col_idx:
+                    max_col_idx = idx
+                break
+    num_cols = max_col_idx + 1
+    matriz = [(r + [""] * num_cols)[:num_cols] for r in linhas_uteis]
+
+    # Alinhamento da 1ª coluna conforme padrão de exportação do banco / VOXIS:
+    # No padrão VOXIS de entrada, o cabeçalho começa com ';TIP_REGISTRO;...' (col 0 vazia)
+    # e as linhas de dados têm o sequencial na col 0 ('1;5;1;...').
+    cab_upper = [c.upper() for c in matriz[0]]
+
+    if len(cab_upper) > 1 and (
+        cab_upper[1] == "TIP_REGISTRO"
+        or (len(cab_upper) > 2 and cab_upper[2] == "NUM_LINHA_ARQUIVO")
+    ):
+        # Já possui a coluna 0 sequencial; garante cabeçalho vazio na posição 0
+        matriz[0][0] = ""
+        for seq_i, r in enumerate(matriz[1:], 1):
+            if r[0] == "":
+                r[0] = str(seq_i)
+    elif (
+        cab_upper[0] == "TIP_REGISTRO"
+        or (len(cab_upper) > 1 and cab_upper[1] == "NUM_LINHA_ARQUIVO")
+        or (cab_upper[0] != "" and bool(set(cab_upper) & _COLUNAS_CHAVE_VOXIS))
+    ):
+        # Planilha começa direto em TIP_REGISTRO na Coluna A → injeta coluna 0 padrão
+        matriz[0] = [""] + matriz[0]
+        for seq_i in range(1, len(matriz)):
+            matriz[seq_i] = [str(seq_i)] + matriz[seq_i]
+
+    linhas_csv = [";".join(r) for r in matriz]
+    qtd_dados = max(len(linhas_csv) - 1, 0)
+    return linhas_csv, qtd_dados
+
+
+def converter_excel_para_csv(caminho_excel: str, caminho_csv_destino: str = None) -> tuple:
+    """
+    Converte um arquivo Excel (.xlsx, .xls, .xlsm ou variantes de ERP) para CSV
+    separado por ';' seguindo o padrão exato do AutoVoxis, com escrita atômica.
+
+    Retorna (caminho_csv_gerado, qtd_linhas_dados).
+    """
+    formato = _detectar_formato_arquivo(caminho_excel)
+    if formato == "csv":
+        return caminho_excel, max(len(_ler_texto_flexivel(caminho_excel).splitlines()) - 1, 0)
+
+    if caminho_csv_destino is None:
+        pasta_dest = os.path.dirname(os.path.abspath(caminho_excel))
+        nome_base = os.path.splitext(os.path.basename(caminho_excel))[0]
+        caminho_csv_destino = os.path.join(pasta_dest, f"{nome_base}.csv")
+
+    os.makedirs(os.path.dirname(os.path.abspath(caminho_csv_destino)), exist_ok=True)
+
+    matriz_bruta = _extrair_matriz_excel(caminho_excel, formato)
+    linhas_csv, qtd_dados = _normalizar_matriz_para_csv_voxis(matriz_bruta)
+
+    # Escrita atômica via arquivo temporário para evitar CSVs truncados
+    pasta_dest = os.path.dirname(os.path.abspath(caminho_csv_destino))
+    nome_tmp = f".tmp_{os.getpid()}_{threading.get_ident()}_{os.path.basename(caminho_csv_destino)}"
+    caminho_tmp = os.path.join(pasta_dest, nome_tmp)
+
+    conteudo_final = "\n".join(linhas_csv)
+    try:
+        # Tenta codificar em latin-1 quando compatível (padrão nativo VOXIS/SAUDI),
+        # usando utf-8 apenas se houver caracteres fora do conjunto latin-1.
+        try:
+            conteudo_final.encode("latin-1")
+            enc_saida = "latin-1"
+        except UnicodeEncodeError:
+            enc_saida = "utf-8"
+
+        with open(caminho_tmp, "w", encoding=enc_saida, newline="") as f:
+            f.write(conteudo_final)
+
+        # Retry curto para contornar locks transitórios de antivírus/indexador no Windows
+        for tentativa in range(4):
+            try:
+                os.replace(caminho_tmp, caminho_csv_destino)
+                break
+            except PermissionError:
+                if tentativa == 3:
+                    raise
+                time.sleep(0.08)
+    finally:
+        if os.path.exists(caminho_tmp):
+            try:
+                os.remove(caminho_tmp)
+            except OSError:
+                pass
+
+    return caminho_csv_destino, qtd_dados
+
+
+def garantir_arquivo_csv(caminho: str) -> str:
+    """
+    Verifica se o arquivo informado é CSV real ou Excel (inclusive Excel renomeado para .csv).
+    Caso seja Excel, converte automaticamente para CSV no padrão ';' sem criar subpastas extras.
+    """
+    formato = _detectar_formato_arquivo(caminho)
+    ext = os.path.splitext(caminho)[1].lower()
+
+    if formato == "csv" and ext == ".csv":
+        return caminho
+
+    pasta_arq = os.path.dirname(os.path.abspath(caminho))
+    pasta_ent = os.path.abspath(DIR_ENTRADA)
+    nome_base = os.path.splitext(os.path.basename(caminho))[0]
+    em_entrada = os.path.normcase(pasta_arq) == os.path.normcase(pasta_ent)
+
+    pasta_destino_csv = pasta_arq if em_entrada else pasta_ent
+    if not em_entrada:
+        try:
+            os.makedirs(pasta_ent, exist_ok=True)
+            sonda = os.path.join(pasta_ent, f".probe_{os.getpid()}")
+            with open(sonda, "w") as _f:
+                pass
+            os.remove(sonda)
+        except OSError:
+            pasta_destino_csv = pasta_arq
+
+    caminho_csv = os.path.join(pasta_destino_csv, f"{nome_base}.csv")
+
+    caminho_gerado, qtd = converter_excel_para_csv(caminho, caminho_csv)
+    log(f"  🔄 Excel → CSV: {os.path.basename(caminho)}  →  {os.path.basename(caminho_gerado)} ({qtd} linhas)")
+
+    return caminho_gerado
+
+
+def preparar_lista_arquivos(caminhos: list) -> tuple:
+    """
+    Recebe uma lista de caminhos selecionados (CSV e/ou Excel), converte os Excel
+    para CSV no padrão ';' e devolve (lista_csvs_deduplicada, qtd_convertidos, lista_erros).
+    """
+    csvs = []
+    vistos = set()
+    convertidos = 0
+    erros = []
+
+    # Ordena priorizando arquivos Excel antes de CSVs homônimos para atualizar o CSV caso ambos sejam selecionados
+    caminhos_ordenados = sorted(
+        caminhos,
+        key=lambda p: (0 if os.path.splitext(p)[1].lower() in EXTENSOES_EXCEL else 1, _natural_sort_key(p)),
+    )
+
+    for caminho in caminhos_ordenados:
+        nome = os.path.basename(caminho)
+        if _arquivo_temporario_ou_ignorado(nome):
+            continue
+        try:
+            formato = _detectar_formato_arquivo(caminho)
+            era_excel = (os.path.splitext(nome)[1].lower() in EXTENSOES_EXCEL) or (formato != "csv")
+            caminho_csv = garantir_arquivo_csv(caminho)
+            if era_excel:
+                convertidos += 1
+            chave = os.path.normcase(os.path.abspath(caminho_csv))
+            if chave not in vistos:
+                vistos.add(chave)
+                csvs.append(caminho_csv)
+        except Exception as ex:
+            erros.append(f"{nome}: {ex}")
+            log(f"❌ Falha ao preparar '{nome}': {ex}")
+
+    csvs.sort(key=_natural_sort_key)
+    return csvs, convertidos, erros
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -159,8 +882,7 @@ def formatar_csv(caminho_entrada: str, caminho_saida: str,
       - Substitui TIP_TRANSACAO e TAB_PRECO conforme parâmetros
     Retorna a quantidade de linhas de dados geradas.
     """
-    with open(caminho_entrada, "r", encoding="utf-8", newline="") as f:
-        conteudo = f.read().splitlines()
+    conteudo = _ler_linhas_csv(caminho_entrada)
 
     if not conteudo:
         raise ValueError("Arquivo vazio")
@@ -203,8 +925,7 @@ def formatar_csv_matr(caminho_entrada: str, pasta_saida_base: str) -> int:
     """
     Transforma o CSV original no formato MATR e divide em até 8 arquivos.
     """
-    with open(caminho_entrada, "r", encoding="latin-1", newline="") as f:
-        linhas = f.read().splitlines()
+    linhas = _ler_linhas_csv(caminho_entrada)
 
     if not linhas:
         raise ValueError("Arquivo vazio")
@@ -276,6 +997,18 @@ def formatar_csv_matr(caminho_entrada: str, pasta_saida_base: str) -> int:
     return linhas_totais
 
 
+def _preparar_selecao_em_thread() -> list:
+    """Garante na thread de trabalho que todos os arquivos selecionados estejam em CSV."""
+    global arquivos_selecionados
+    prontos, _, erros = preparar_lista_arquivos(arquivos_selecionados)
+    arquivos_selecionados = prontos
+    if ui:
+        ui.root.after(0, lambda n=len(prontos): ui.lbl_arq.config(text=f"{n} arquivo(s)"))
+    if erros and not prontos:
+        log("❌ Nenhum arquivo válido restou após a verificação CSV/Excel.")
+    return prontos
+
+
 def executar_formatacao():
     """Roda em thread separada. Formata todos os CSVs nas 4 variantes."""
     if not arquivos_selecionados:
@@ -287,16 +1020,21 @@ def executar_formatacao():
 
     ui.root.after(0, ui.bloquear_botoes_fase1)
 
+    arquivos_csv = _preparar_selecao_em_thread()
+    if not arquivos_csv:
+        ui.root.after(0, ui.liberar_botoes_fase1)
+        return
+
     total_ok = total_err = 0
     log("═" * 48)
-    log(f"🚀 Formatando {len(arquivos_selecionados)} arquivo(s) em 4 variantes...")
+    log(f"🚀 Formatando {len(arquivos_csv)} arquivo(s) em 4 variantes...")
 
     for passo in PASSOS:
         pasta_passo = os.path.join(pasta_saida, passo["pasta"])
         os.makedirs(pasta_passo, exist_ok=True)
         log(f"\n📁 {passo['label']}")
 
-        for arq in sorted(arquivos_selecionados, key=_natural_sort_key):
+        for arq in sorted(arquivos_csv, key=_natural_sort_key):
             nome = os.path.splitext(os.path.basename(arq))[0].replace("_original", "")
             dest = os.path.join(
                 pasta_passo,
@@ -328,11 +1066,16 @@ def executar_formatacao_matr():
 
     ui.root.after(0, ui.bloquear_botoes_fase1)
 
+    arquivos_csv = _preparar_selecao_em_thread()
+    if not arquivos_csv:
+        ui.root.after(0, ui.liberar_botoes_fase1)
+        return
+
     total_ok = total_err = 0
     log("═" * 48)
-    log(f"🚀 Formatando {len(arquivos_selecionados)} arquivo(s) em MATR (8 subpastas por arquivo)...")
+    log(f"🚀 Formatando {len(arquivos_csv)} arquivo(s) em MATR (8 subpastas por arquivo)...")
 
-    for arq in sorted(arquivos_selecionados, key=_natural_sort_key):
+    for arq in sorted(arquivos_csv, key=_natural_sort_key):
         try:
             qtd = formatar_csv_matr(arq, pasta_saida)
             log(f"  ✅ {os.path.basename(arq)}  →  {qtd} linhas totais (dividido)")
@@ -353,8 +1096,7 @@ def formatar_csv_cthb(caminho_entrada: str, pasta_saida_base: str) -> int:
     """
     Transforma o CSV original no formato CTHB e divide em HP e SADT.
     """
-    with open(caminho_entrada, "r", encoding="latin-1", newline="") as f:
-        linhas = f.read().splitlines()
+    linhas = _ler_linhas_csv(caminho_entrada)
 
     if not linhas:
         raise ValueError("Arquivo vazio")
@@ -428,11 +1170,16 @@ def executar_formatacao_cthb():
 
     ui.root.after(0, ui.bloquear_botoes_fase1)
 
+    arquivos_csv = _preparar_selecao_em_thread()
+    if not arquivos_csv:
+        ui.root.after(0, ui.liberar_botoes_fase1)
+        return
+
     total_ok = total_err = 0
     log("═" * 48)
-    log(f"🚀 Formatando {len(arquivos_selecionados)} arquivo(s) em CTHB (2 subpastas por arquivo)...")
+    log(f"🚀 Formatando {len(arquivos_csv)} arquivo(s) em CTHB (2 subpastas por arquivo)...")
 
-    for arq in sorted(arquivos_selecionados, key=_natural_sort_key):
+    for arq in sorted(arquivos_csv, key=_natural_sort_key):
         try:
             qtd = formatar_csv_cthb(arq, pasta_saida)
             log(f"  ✅ {os.path.basename(arq)}  →  {qtd} linhas totais (dividido)")
@@ -1202,16 +1949,78 @@ class AutoVoxisUI:
         global arquivos_selecionados
         inicial = DIR_ENTRADA if os.path.isdir(DIR_ENTRADA) else _BASE_DIR
         arqs = filedialog.askopenfilenames(
-            title="Selecionar CSVs originais",
+            title="Selecionar arquivos originais (CSV ou Excel)",
             initialdir=inicial,
-            filetypes=[("CSV", "*.csv"), ("Todos", "*.*")])
-        if arqs:
-            arquivos_selecionados = list(arqs)
+            filetypes=[
+                ("CSV e Excel", "*.csv *.xlsx *.xls *.xlsm"),
+                ("CSV", "*.csv"),
+                ("Excel", "*.xlsx *.xls *.xlsm"),
+                ("Todos", "*.*"),
+            ])
+        if not arqs:
+            return
+
+        # Filtra eventuais arquivos temporários (~$) caso selecionados com Ctrl+A
+        arqs_validos = [
+            a for a in arqs
+            if not _arquivo_temporario_ou_ignorado(os.path.basename(a))
+        ]
+        if not arqs_validos:
+            return
+
+        precisa_converter = any(
+            os.path.splitext(a)[1].lower() in EXTENSOES_EXCEL for a in arqs_validos
+        )
+        if not precisa_converter:
+            # Verifica rapidamente magic bytes caso haja Excel renomeado para .csv
+            for a in arqs_validos:
+                try:
+                    if _detectar_formato_arquivo(a) != "csv":
+                        precisa_converter = True
+                        break
+                except Exception:
+                    precisa_converter = True
+                    break
+
+        if not precisa_converter:
+            arquivos_selecionados = sorted(arqs_validos, key=_natural_sort_key)
             n = len(arquivos_selecionados)
             self.lbl_arq.config(text=f"{n} arquivo(s)")
-            log(f"📄 {n} arquivo(s) selecionado(s)")
+            log(f"📄 {n} arquivo(s) CSV selecionado(s)")
             for a in arquivos_selecionados:
                 log(f"   • {os.path.basename(a)}")
+            return
+
+        # Converte somente os arquivos selecionados que forem Excel, em thread separada
+        self.bloquear_botoes_fase1()
+        log(f"⏳ Verificando seleção e convertendo Excel para CSV ({len(arqs_validos)} item(ns))...")
+
+        def _worker_sel():
+            global arquivos_selecionados
+            try:
+                prontos, qtd_conv, erros = preparar_lista_arquivos(arqs_validos)
+                arquivos_selecionados = prontos
+                n = len(prontos)
+                self.root.after(0, lambda: self.lbl_arq.config(text=f"{n} arquivo(s)"))
+                log(
+                    f"📄 {n} arquivo(s) pronto(s) em CSV"
+                    + (f" ({qtd_conv} convertido(s) de Excel)" if qtd_conv else "")
+                )
+                for a in prontos:
+                    log(f"   • {os.path.basename(a)}")
+                if erros:
+                    self.root.after(
+                        0,
+                        lambda: messagebox.showwarning(
+                            "Aviso na conversão",
+                            "Alguns arquivos apresentaram erro na conversão:\n\n"
+                            + "\n".join(erros[:8]),
+                        ),
+                    )
+            finally:
+                self.root.after(0, self.liberar_botoes_fase1)
+
+        threading.Thread(target=_worker_sel, daemon=True).start()
 
     def _sel_pasta(self):
         global pasta_saida
@@ -1225,7 +2034,7 @@ class AutoVoxisUI:
 
     def _formatar(self):
         if not arquivos_selecionados:
-            messagebox.showerror("Erro", "Selecione os CSVs originais primeiro.")
+            messagebox.showerror("Erro", "Selecione os arquivos originais primeiro.")
             return
         modo = self.modo_fluxo.get()
         if modo == "MATR":
@@ -1237,24 +2046,47 @@ class AutoVoxisUI:
 
     def _apagar_conteudo_dir(self, pasta: str) -> tuple:
         """
-        Apaga todos os arquivos dentro da pasta (mantem a pasta em si).
-        Retorna (qtd_apagados, lista_erros).
+        Apaga todos os arquivos e subpastas dentro da pasta (mantém a pasta raiz).
+        Retorna (qtd_apagados, lista_tuplas_erro[(caminho, excecao)]).
         """
         apagados = 0
         erros = []
         if not pasta or not os.path.isdir(pasta):
             return 0, []
 
+        gc.collect()  # garante liberação imediata de eventuais descritores em memória
+
         for root, dirs, files in os.walk(pasta, topdown=False):
             for nome in files:
                 caminho = os.path.join(root, nome)
-                try:
-                    os.remove(caminho)
-                    apagados += 1
-                except Exception as ex:
-                    erros.append(f"{caminho}: {ex}")
+                removido = False
+                ultimo_erro = None
+                for tentativa in range(3):
+                    try:
+                        try:
+                            os.chmod(caminho, stat.S_IWRITE)
+                        except OSError:
+                            pass
+                        os.remove(caminho)
+                        apagados += 1
+                        removido = True
+                        break
+                    except FileNotFoundError:
+                        # Ex: arquivo ~$ temporário removido automaticamente ao fechar o Excel
+                        removido = True
+                        break
+                    except Exception as ex:
+                        ultimo_erro = ex
+                        time.sleep(0.08)
+                if not removido and ultimo_erro is not None:
+                    erros.append((caminho, ultimo_erro))
+
             for nome in dirs:
                 caminho = os.path.join(root, nome)
+                try:
+                    os.chmod(caminho, stat.S_IWRITE)
+                except OSError:
+                    pass
                 try:
                     os.rmdir(caminho)
                 except Exception:
@@ -1268,14 +2100,44 @@ class AutoVoxisUI:
         msg = (
             "Isso vai apagar TODOS os arquivos em:\n"
             f"- Entrada: {DIR_ENTRADA}\n"
-            f"- Saida:   {pasta_saida}\n\n"
+            f"- Saída:   {pasta_saida}\n\n"
             "Deseja continuar?"
         )
         if not messagebox.askyesno("Confirmar limpeza", msg):
             return
 
-        apag_entrada, err_entrada = self._apagar_conteudo_dir(DIR_ENTRADA)
-        apag_saida, err_saida = self._apagar_conteudo_dir(pasta_saida)
+        total_apag_ent = 0
+        total_apag_sai = 0
+
+        while True:
+            apag_ent, err_ent = self._apagar_conteudo_dir(DIR_ENTRADA)
+            apag_sai, err_sai = self._apagar_conteudo_dir(pasta_saida)
+            total_apag_ent += apag_ent
+            total_apag_sai += apag_sai
+
+            erros_todos = err_ent + err_sai
+            if not erros_todos:
+                break
+
+            # Destaca arquivos abertos no Excel (WinError 32 / PermissionError), omitindo ~$ duplicados na listagem
+            nomes_travados = []
+            for cam, _ex in erros_todos:
+                base = os.path.basename(cam)
+                if not base.startswith("~$"):
+                    nomes_travados.append(base)
+            if not nomes_travados:
+                nomes_travados = [os.path.basename(cam) for cam, _ in erros_todos]
+
+            lista_txt = "\n".join(f"• {n}" for n in nomes_travados[:8])
+            repetir = messagebox.askretrycancel(
+                "Arquivo em uso (ex: Excel aberto)",
+                "Não foi possível apagar o(s) seguinte(s) arquivo(s) porque estão "
+                "abertos em outro programa (como o Microsoft Excel):\n\n"
+                f"{lista_txt}\n\n"
+                "Feche o(s) arquivo(s) no Excel e clique em 'Repetir' para concluir a limpeza."
+            )
+            if not repetir:
+                break
 
         arquivos_selecionados = []
         self.lbl_arq.config(text="0 selecionado(s)")
@@ -1286,15 +2148,12 @@ class AutoVoxisUI:
             self._btn_passo[pid].config(state="disabled", fg=self.C["dim"])
         self.btn_auto.config(state="disabled")
         self._limpar_log()
-        log(f"🗑  Limpo. Entrada: {apag_entrada} arquivo(s). Saida: {apag_saida} arquivo(s).")
+        log(f"🗑  Limpo. Entrada: {total_apag_ent} arquivo(s). Saída: {total_apag_sai} arquivo(s).")
 
-        erros = err_entrada + err_saida
-        if erros:
-            log("⚠️  Alguns arquivos nao puderam ser apagados.")
-            for e in erros[:10]:
-                log(f"   • {e}")
-            if len(erros) > 10:
-                log(f"   • ... +{len(erros) - 10} erro(s)")
+        if erros_todos:
+            log("⚠️  Alguns arquivos permaneceram por estarem abertos em outro programa:")
+            for cam, ex in erros_todos[:10]:
+                log(f"   • {os.path.basename(cam)}: {ex}")
 
     def _limpar_log(self):
         self.txt.config(state="normal")
